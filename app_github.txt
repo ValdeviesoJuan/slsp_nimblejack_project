@@ -1,0 +1,338 @@
+
+import streamlit as st
+import pandas as pd
+from PIL import Image
+from datetime import datetime
+import google.generativeai as genai
+import gspread
+from oauth2client.service_account import ServiceAccountCredentials
+import time
+import requests
+import json
+import re
+
+# --- 1. PROFESSIONAL PAGE CONFIG ---
+st.set_page_config(
+    page_title="NimbleJack Receipt Scanner", 
+    layout="centered"
+)
+
+# --- 2. WHITE-LABEL CSS ---
+hide_streamlit_style = """
+            <style>
+            #MainMenu {visibility: hidden;}
+            footer {visibility: hidden;}
+            header {visibility: hidden;}
+            .stDeployButton {display:none;}
+            </style>
+            """
+st.markdown(hide_streamlit_style, unsafe_allow_html=True)
+
+# --- CONFIGURATION VARIABLES ---
+# ⚠️ REPLACE WITH YOUR ADMIN SHEET ID
+MASTER_ADMIN_SHEET_ID = "10dxYMdN0VKFBOvRY_WT5yUP_fND6BS9_5hHo0bQKEQM"
+
+# --- SECRETS SETUP ---
+try:
+    if "GOOGLE_API_KEY" in st.secrets:
+        GOOGLE_API_KEY = st.secrets["GOOGLE_API_KEY"]
+    else:
+        st.error("System Error: Missing API Key.")
+        st.stop()
+
+    if "gcp_service_account" in st.secrets:
+        SHEETS_CREDS = dict(st.secrets["gcp_service_account"])
+        if "private_key" in SHEETS_CREDS:
+            SHEETS_CREDS["private_key"] = SHEETS_CREDS["private_key"].replace("\\n", "\n")
+    else:
+        st.error("System Error: Missing Credential Configuration.")
+        st.stop()
+except Exception as e:
+    st.error(f"Configuration Error: {e}")
+    st.stop()
+
+genai.configure(api_key=GOOGLE_API_KEY)
+
+# --- BACKEND FUNCTIONS ---
+
+@st.cache_resource
+def get_google_sheet_client():
+    scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
+    creds = ServiceAccountCredentials.from_json_keyfile_dict(SHEETS_CREDS, scope)
+    return gspread.authorize(creds)
+
+@st.cache_data(ttl=600)
+def fetch_sheet_data(sheet_id):
+    try:
+        client = get_google_sheet_client()
+        sheet = client.open_by_key(sheet_id).sheet1
+        return sheet.get_all_values()
+    except:
+        return None
+
+@st.cache_data
+def convert_df_to_excel(df):
+    import io
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine='openpyxl') as writer:
+        df.to_excel(writer, index=False, sheet_name='Transactions')
+    return buffer.getvalue()
+
+def check_login(username, password):
+    try:
+        client = get_google_sheet_client()
+        sh = client.open_by_key(MASTER_ADMIN_SHEET_ID).sheet1
+        users = sh.get_all_records()
+        current_date = datetime.now().date()
+        
+        for user in users:
+            if str(user['Username']).strip() == str(username).strip() and str(user['Password']).strip() == str(password).strip():
+                try:
+                    end_date_str = str(user['End_Date']).strip()
+                    sub_end_date = datetime.strptime(end_date_str, "%Y-%m-%d").date()
+                    if current_date > sub_end_date:
+                        return None, "❌ Subscription Expired."
+                    return user['Sheet_ID'], "Success"
+                except:
+                    return user['Sheet_ID'], "Success (Date Warning)"
+        return None, "❌ Access Denied."
+    except Exception as e:
+        return None, "System Error"
+
+def clean_currency(value):
+    try:
+        clean = re.sub(r'[^\d.-]', '', str(value))
+        return float(clean)
+    except:
+        return 0.0
+
+def clean_invoice(value):
+    return re.sub(r'[\W_]+', '', str(value).lower())
+
+def check_duplicate(raw_data, new_invoice, new_total):
+    try:
+        if not raw_data or len(raw_data) <= 1:
+            return False
+            
+        target_inv = clean_invoice(new_invoice)
+        target_tot = clean_currency(new_total)
+
+        if "n/a" in target_inv or target_inv == "":
+            return False
+
+        for row in raw_data[1:]:
+            if len(row) > 9:
+                old_inv = row[5]
+                old_tot = row[9]
+                db_inv = clean_invoice(old_inv)
+                db_tot = clean_currency(old_tot)
+                
+                if db_inv == target_inv and abs(db_tot - target_tot) < 0.1:
+                    return True
+        return False
+    except:
+        return False
+
+def delete_row_by_invoice(sheet, invoice_to_delete, current_user):
+    try:
+        cell_list = sheet.findall(invoice_to_delete, in_column=6)
+        for cell in cell_list:
+            row_user = sheet.cell(cell.row, 2).value
+            if str(row_user).strip() == str(current_user).strip():
+                sheet.delete_rows(cell.row)
+                return True, "✅ Transaction deleted."
+        return False, "❌ Error: Invoice not found or permission denied."
+    except Exception as e:
+        return False, f"❌ System Error: {str(e)}"
+
+# --- FRONTEND ---
+
+if 'logged_in' not in st.session_state:
+    st.session_state['logged_in'] = False
+
+if not st.session_state['logged_in']:
+    st.markdown("## NimbleJack Receipt Scanner")
+    with st.form("login_form"):
+        user = st.text_input("Username")
+        pw = st.text_input("Password", type="password")
+        submitted = st.form_submit_button("Login")
+        if submitted:
+            sid, msg = check_login(user, pw)
+            if sid:
+                st.session_state.update({'logged_in': True, 'sheet_id': sid, 'user': user})
+                st.rerun()
+            else:
+                st.error(msg)
+    st.stop() 
+
+# DASHBOARD
+st.sidebar.text(f"User: {st.session_state['user']}")
+if st.sidebar.button("Sign Out"):
+    st.session_state['logged_in'] = False
+    st.rerun()
+
+st.title("NimbleJack Receipt Scanner")
+
+tab1, tab2 = st.tabs(["📸 Scan Receipt", "📜 History & Manage"])
+
+# === TAB 1: SCANNER ===
+with tab1:
+    st.markdown("### Upload New Transaction")
+    uploaded_file = st.file_uploader("Upload Receipt", type=["jpg", "png", "jpeg"])
+
+    if uploaded_file:
+        image = Image.open(uploaded_file)
+        st.image(image, width=300)
+        
+        if st.button("Process Document"):
+            with st.spinner("⚡ NimbleJack AI is processing..."):
+                
+                # --- SAFE MODE MODEL LIST ---
+                # 1. gemini-1.5-flash: The standard, fast model (Worked before)
+                # 2. gemini-pro: The legacy 1.0 model (Almost always works)
+                model_list = [
+                   'gemini-1.5-flash',
+                'gemini-2.5-flash-lite',
+                'gemini-1.5-flash-8b',
+                'gemini-2.0-flash-exp',
+                'gemini-1.5-pro'
+                ]
+                
+                ai_response_text = None
+                last_error = "No attempts made."
+
+                for model_name in model_list:
+                    try:
+                        model = genai.GenerativeModel(model_name)
+                        prompt = """
+                        Extract these exact keys in JSON format: "merchant", "tin", "date", "invoice_number", "currency", "net_amount", "vat_amount", "total_amount".
+                        Do not include Markdown. Only return the JSON object.
+                        If Net/VAT are missing, calculate them (Net = Total / 1.12).
+                        """
+                        response = model.generate_content([prompt, image])
+                        ai_response_text = response.text
+                        break 
+                    except Exception as e:
+                        # Wait 1 second and try the next model
+                        time.sleep(1)
+                        last_error = str(e)
+                        continue
+                
+                if ai_response_text is None:
+                    st.error(f"System Busy. Error Details: {last_error}")
+                    st.stop()
+
+                # --- SMART JSON PARSER ---
+                try:
+                    match = re.search(r'\{.*\}', ai_response_text, re.DOTALL)
+                    if match:
+                        clean_text = match.group(0)
+                        data = json.loads(clean_text)
+                    else:
+                        raise ValueError("No JSON found")
+                    
+                    merchant = data.get("merchant", "N/A")
+                    tin = data.get("tin", "N/A")
+                    date = data.get("date", "N/A")
+                    invoice_num = data.get("invoice_number", "N/A")
+                    currency = data.get("currency", "N/A")
+                    net_amt = data.get("net_amount", "0.00")
+                    vat_amt = data.get("vat_amount", "0.00")
+                    total = data.get("total_amount", "0.00")
+                except Exception as e:
+                    st.error(f"Error parsing receipt data. (Raw AI: {ai_response_text[:50]}...)")
+                    st.stop()
+
+                c1, c2, c3 = st.columns(3)
+                c1.metric("Merchant", merchant)
+                c2.metric("Date", date)
+                c3.metric("Invoice #", invoice_num)
+                f1, f2, f3 = st.columns(3)
+                f1.metric("Net", f"{net_amt}")
+                f2.metric("VAT", f"{vat_amt}")
+                f3.metric("TOTAL", f"{currency} {total}")
+                
+                try:
+                    client = get_google_sheet_client()
+                    sheet = client.open_by_key(st.session_state['sheet_id']).sheet1
+                    
+                    raw_data = fetch_sheet_data(st.session_state['sheet_id'])
+                    
+                    if check_duplicate(raw_data, invoice_num, total):
+                        st.error(f"❌ Duplicate Blocked: Invoice '{invoice_num}' exists.")
+                    else:
+                        row_data = [str(datetime.now()), st.session_state['user'], merchant, tin, date, invoice_num, currency, net_amt, vat_amt, total]
+                        sheet.append_row(row_data)
+                        st.cache_data.clear() # Clear cache on write
+                        st.success("Saved!")
+                        time.sleep(1)
+                        st.rerun()
+                except Exception as e:
+                    st.error(f"Save Failed: {e}")
+
+# === TAB 2: HISTORY ===
+with tab2:
+    st.markdown("### Transaction History")
+    try:
+        raw_data = fetch_sheet_data(st.session_state['sheet_id'])
+        
+        if raw_data and len(raw_data) > 1:
+            headers = [h.strip() for h in raw_data[0]]
+            rows = raw_data[1:]
+            df = pd.DataFrame(rows, columns=headers)
+            
+            user_col_name = None
+            for col in df.columns:
+                if col.lower() == 'user':
+                    user_col_name = col
+                    break
+            
+            if user_col_name:
+                user_df = df[df[user_col_name] == st.session_state['user']]
+                
+                if not user_df.empty:
+                    # Provide download button above dataframe using cached Excel export
+                    excel_data = convert_df_to_excel(user_df)
+                    st.download_button(
+                        label="📥 Download as Excel (.xlsx)",
+                        data=excel_data,
+                        file_name=f"nimblejack_receipts_{st.session_state['user']}.xlsx",
+                        mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+                    )
+                    
+                    st.dataframe(user_df, use_container_width=True)
+                    st.divider()
+                    st.subheader("🗑️ Delete Transaction")
+                    
+                    inv_col_name = None
+                    for col in user_df.columns:
+                        if 'invoice' in col.lower():
+                            inv_col_name = col
+                            break
+                    
+                    if inv_col_name:
+                        invoice_list = user_df[inv_col_name].tolist()
+                        invoice_to_delete = st.selectbox("Select Invoice to Delete:", invoice_list)
+                        if st.button("Delete"):
+                            client = get_google_sheet_client()
+                            sheet = client.open_by_key(st.session_state['sheet_id']).sheet1
+                            success, msg = delete_row_by_invoice(sheet, invoice_to_delete, st.session_state['user'])
+                            if success:
+                                st.cache_data.clear() # Clear cache on delete
+                                st.success(msg)
+                                time.sleep(1)
+                                st.rerun()
+                            else:
+                                st.error(msg)
+                    else:
+                        st.warning("Cannot find 'Invoice' column.")
+                else:
+                    st.info("No transactions found for your user.")
+            else:
+                st.error("Error: Could not find 'User' column in spreadsheet.")
+        else:
+            st.info("Database is empty.")
+            
+    except Exception as e:
+        st.error(f"History Error: {e}")
+
