@@ -1,4 +1,13 @@
-.venv
-.streamlit
-.claude
+# Virtual environment
+.venv/
+venv/
+
+# Streamlit secrets
+.streamlit/secrets.toml
+
+# Python cache
+__pycache__/
+*.py[cod]
+
 .agents
+.claude
