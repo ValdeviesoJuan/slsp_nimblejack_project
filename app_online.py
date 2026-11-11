@@ -1,7 +1,7 @@
 import streamlit as st
 import pandas as pd
 from PIL import Image
-from datetime import datetime
+from datetime import datetime 
 import google.generativeai as genai
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
@@ -215,9 +215,11 @@ with tab1:
                 # --- NEW GENERATION MODEL LIST ---
                 # Based on the user's explicit Google AI Studio API permissions
                 model_list = [
+                   "gemini-3.8-flash",
                    'gemini-2.5-flash',
                    'gemini-2.0-flash',
                    'gemini-flash-latest'
+                   
                 ]
                 
                 ai_response_text = None
