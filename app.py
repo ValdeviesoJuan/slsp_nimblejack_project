@@ -2,7 +2,7 @@ import streamlit as st
 import pandas as pd
 from PIL import Image
 from datetime import datetime
-import google.generativeai as genai
+from google import genai
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
 from googleapiclient.discovery import build
@@ -53,7 +53,8 @@ except Exception as e:
     st.error(f"Configuration Error: {e}")
     st.stop()
 
-genai.configure(api_key=GOOGLE_API_KEY)
+# The new google-genai SDK uses a client instance instead of global configuration.
+genai_client = genai.Client(api_key=GOOGLE_API_KEY)
 
 # --- BACKEND FUNCTIONS ---
 
@@ -225,13 +226,15 @@ with tab1:
 
                 for model_name in model_list:
                     try:
-                        model = genai.GenerativeModel(model_name)
                         prompt = """
                         Extract these exact keys in JSON format: "merchant", "tin", "date" (must be strictly YYYY-MM-DD), "invoice_number", "currency", "net_amount", "vat_amount", "total_amount".
                         Do not include Markdown. Only return the JSON object.
                         If Net/VAT are missing, calculate them (Net = Total / 1.12).
                         """
-                        response = model.generate_content([prompt, image])
+                        response = genai_client.models.generate_content(
+                            model=model_name,
+                            contents=[prompt, image],
+                        )
                         ai_response_text = response.text
                         break 
                     except Exception as e:
