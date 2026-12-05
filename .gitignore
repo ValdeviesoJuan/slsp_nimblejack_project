@@ -4,6 +4,7 @@ venv/
 
 # Streamlit secrets
 .streamlit/secrets.toml
+.streamlit/secrets.txt
 
 # Python cache
 __pycache__/
@@ -11,3 +12,5 @@ __pycache__/
 
 .agents
 .claude
+credentials.json
+runthis.py

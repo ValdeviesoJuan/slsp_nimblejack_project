@@ -13,6 +13,9 @@ import json
 import re
 import io
 
+from google.oauth2.credentials import Credentials
+from google.auth.transport.requests import Request 
+
 # --- 1. PROFESSIONAL PAGE CONFIG ---
 st.set_page_config(
     page_title="NimbleJack Receipt Scanners", 
@@ -32,7 +35,7 @@ st.markdown(hide_streamlit_style, unsafe_allow_html=True)
 
 # --- CONFIGURATION VARIABLES ---
 # ⚠️ REPLACE WITH YOUR ADMIN SHEET ID
-MASTER_ADMIN_SHEET_ID = "10dxYMdN0VKFBOvRY_WT5yUP_fND6BS9_5hHo0bQKEQM"
+MASTER_ADMIN_SHEET_ID = "155k3ftu83CyOBwMLaxP0JwghOVSrRtCGOmcpn8hF-sA"
 
 # --- SECRETS SETUP ---
 try:
@@ -40,7 +43,7 @@ try:
         GOOGLE_API_KEY = st.secrets["GOOGLE_API_KEY"]
     else:
         st.error("System Error: Missing API Key.")
-        st.stop()
+        st.stop() 
 
     if "gcp_service_account" in st.secrets:
         SHEETS_CREDS = dict(st.secrets["gcp_service_account"])
@@ -80,22 +83,54 @@ def convert_df_to_excel(df):
         df.to_excel(writer, index=False, sheet_name='Transactions')
     return buffer.getvalue()
 
+def get_drive_service():
+    oauth = st.secrets["gcp_oauth"]
+    creds = Credentials(
+        None,
+        refresh_token=oauth["refresh_token"],
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=oauth["client_id"],
+        client_secret=oauth["client_secret"],
+        scopes=["https://www.googleapis.com/auth/drive"],
+    )
+    if not creds.valid:
+        creds.refresh(Request())
+    return build("drive", "v3", credentials=creds)
+
+# NEW UPLOAD FUNCTION USING OAUTH2
 def upload_to_drive(image_file, filename, folder_id):
     try:
         if not folder_id or folder_id == "N/A" or folder_id == "":
             return "No Drive Folder Configured"
-        
-        creds = ServiceAccountCredentials.from_json_keyfile_dict(SHEETS_CREDS, ["https://www.googleapis.com/auth/drive"])
-        service = build('drive', 'v3', credentials=creds)
-        
-        file_metadata = {'name': filename, 'parents': [folder_id]}
+
+        service = get_drive_service()
+        file_metadata = {"name": filename, "parents": [folder_id]}
         image_file.seek(0)
         media = MediaIoBaseUpload(image_file, mimetype=image_file.type)
-        
-        file = service.files().create(body=file_metadata, media_body=media, fields='id, webViewLink').execute()
-        return file.get('webViewLink')
+        file = service.files().create(
+            body=file_metadata, media_body=media, fields="id, webViewLink"
+        ).execute()
+        return file.get("webViewLink")
     except Exception as e:
         return f"Upload Error: {e}"
+
+# PREVIOUS IMPLEMENTATION (COMMENTED OUT)
+# def upload_to_drive(image_file, filename, folder_id):
+#     try:
+#         if not folder_id or folder_id == "N/A" or folder_id == "":
+#             return "No Drive Folder Configured"
+        
+#         creds = ServiceAccountCredentials.from_json_keyfile_dict(SHEETS_CREDS, ["https://www.googleapis.com/auth/drive"])
+#         service = build('drive', 'v3', credentials=creds)
+        
+#         file_metadata = {'name': filename, 'parents': [folder_id]}
+#         image_file.seek(0)
+#         media = MediaIoBaseUpload(image_file, mimetype=image_file.type)
+        
+#         file = service.files().create(body=file_metadata, media_body=media, fields='id, webViewLink').execute()
+#         return file.get('webViewLink')
+#     except Exception as e:
+#         return f"Upload Error: {e}"
 
 def check_login(username, password):
     try:
@@ -172,14 +207,13 @@ def delete_row_by_invoice(sheet, invoice_to_delete, current_user, inv_col=6):
         return False, f"❌ System Error: {str(e)}"
 
 # --- FRONTEND ---
-
 if 'logged_in' not in st.session_state:
     st.session_state['logged_in'] = False
 
 if not st.session_state['logged_in']:
     st.markdown("## NimbleJack Receipt Scanner")
     with st.form("login_form"):
-        user = st.text_input("Username")
+        user = st.text_input("Username", type="default")
         pw = st.text_input("Password", type="password")
         submitted = st.form_submit_button("Login")
         if submitted:
@@ -203,7 +237,7 @@ tab1, tab2 = st.tabs(["📸 Scan Receipt", "📜 History & Manage"])
 
 # === TAB 1: SCANNER ===
 with tab1:
-    st.markdown("### Upload New Transaction")
+    st.markdown("### Upload New Transaction") 
     uploaded_file = st.file_uploader("Upload Receipt", type=["jpg", "png", "jpeg"])
 
     if uploaded_file:
@@ -216,11 +250,10 @@ with tab1:
                 # --- NEW GENERATION MODEL LIST ---
                 # Based on the user's explicit Google AI Studio API permissions
                 model_list = [
-                   "gemini-3.8-flash",
+                   "gemini-3.5-flash-lite",
                    'gemini-2.5-flash',
                    'gemini-2.0-flash',
                    'gemini-flash-latest'
-                   
                 ]
                 
                 ai_response_text = None
@@ -229,9 +262,13 @@ with tab1:
                 for model_name in model_list:
                     try:
                         prompt = """
-                        Extract these exact keys in JSON format: "merchant", "tin", "date" (must be strictly YYYY-MM-DD), "invoice_number", "currency", "net_amount", "vat_amount", "total_amount".
+                        Extract these exact keys in JSON format: "invoice_date" (when the invoice was issued/taken, usually it's in line with the time. Also when extracting the date, it must be strictly YYYY-MM-DD), "merchant", "tax_type", "tin", "currency", "invoice_type", "invoice_number", "total_amount", "net_amount", "vat_amount".
                         Do not include Markdown. Only return the JSON object.
                         If Net/VAT are missing, calculate them (Net = Total / 1.12).
+                        For the tax_type key, examples of its values are "VAT", "Non-VAT", if you can't find it, return "N/A".
+                        For the invoice_type key, examples of its values are "Sales Invoice", "Official Receipt", "Cash Invoice", "Service Invoice", "Acknowledgement Receipt", etc. If you can't find it, return "N/A".
+                        If any key is unclear, return "Unclear" for that key.
+                        If any key is missing or can't be found, return "N/A" for that key.
                         """
                         response = genai_client.models.generate_content(
                             model=model_name,
@@ -259,14 +296,17 @@ with tab1:
                     else:
                         raise ValueError("No JSON found")
                     
-                    merchant = data.get("merchant", "N/A")
-                    tin = data.get("tin", "N/A")
                     date = data.get("date", "N/A")
-                    invoice_num = data.get("invoice_number", "N/A")
+                    invoice_date = data.get("invoice_date", "N/A")
+                    merchant = data.get("merchant", "N/A")
+                    tax_type = data.get("tax_type", "N/A")
+                    tin = data.get("tin", "N/A")
                     currency = data.get("currency", "N/A")
+                    invoice_type = data.get("invoice_type", "N/A")
+                    invoice_num = data.get("invoice_number", "N/A")
+                    total = data.get("total_amount", "0.00")
                     net_amt = data.get("net_amount", "0.00")
                     vat_amt = data.get("vat_amount", "0.00")
-                    total = data.get("total_amount", "0.00")
                 except Exception as e:
                     st.error(f"Error parsing receipt data. (Raw AI: {ai_response_text[:50]}...)")
                     st.stop()
@@ -278,7 +318,7 @@ with tab1:
                 f1, f2, f3 = st.columns(3)
                 f1.metric("Net", f"{net_amt}")
                 f2.metric("VAT", f"{vat_amt}")
-                f3.metric("TOTAL", f"{currency} {total}")
+                f3.metric("TOTAL", f"{total}")
                 
                 try:
                     client = get_google_sheet_client()
@@ -300,14 +340,16 @@ with tab1:
                         row_data = [
                             str(datetime.now()), 
                             st.session_state['user'], 
+                            invoice_date,
                             merchant, 
+                            tax_type,
                             tin, 
-                            date, 
+                            currency,
+                            invoice_type,
                             invoice_num, 
-                            currency, 
+                            total,
                             net_amt, 
                             vat_amt, 
-                            total,
                             img_link
                         ]
                         sheet.append_row(row_data)
@@ -331,6 +373,7 @@ with tab1:
                         st.rerun()
                 except Exception as e:
                     st.error(f"Save Failed: {e}")
+                    
 with tab2:
     st.markdown("### Transaction History")
     try:
