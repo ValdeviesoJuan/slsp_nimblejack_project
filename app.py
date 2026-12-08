@@ -35,17 +35,21 @@ st.markdown(hide_streamlit_style, unsafe_allow_html=True)
 MASTER_ADMIN_SHEET_ID = "10dxYMdN0VKFBOvRY_WT5yUP_fND6BS9_5hHo0bQKEQM"
 
 # --- SECRETS SETUP ---
+GOOGLE_API_KEY: str = ""
+SHEETS_CREDS: dict[str, object] = {}
+
 try:
     if "GOOGLE_API_KEY" in st.secrets:
-        GOOGLE_API_KEY = st.secrets["GOOGLE_API_KEY"]
+        GOOGLE_API_KEY = str(st.secrets["GOOGLE_API_KEY"])
     else:
         st.error("System Error: Missing API Key.")
         st.stop()
 
     if "gcp_service_account" in st.secrets:
         SHEETS_CREDS = dict(st.secrets["gcp_service_account"])
-        if "private_key" in SHEETS_CREDS:
-            SHEETS_CREDS["private_key"] = SHEETS_CREDS["private_key"].replace("\\n", "\n")
+        private_key = SHEETS_CREDS.get("private_key")
+        if isinstance(private_key, str):
+            SHEETS_CREDS["private_key"] = private_key.replace("\\n", "\n")
     else:
         st.error("System Error: Missing Credential Configuration.")
         st.stop()
@@ -60,8 +64,13 @@ genai_client = genai.Client(api_key=GOOGLE_API_KEY)
 
 @st.cache_resource
 def get_google_sheet_client():
-    scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
-    creds = ServiceAccountCredentials.from_json_keyfile_dict(SHEETS_CREDS, scope)
+    scopes = [
+        "https://spreadsheets.google.com/feeds",
+        "https://www.googleapis.com/auth/drive",
+    ]
+    creds = ServiceAccountCredentials.from_json_keyfile_dict(
+        SHEETS_CREDS, scopes=scopes  # type: ignore[arg-type]  # oauth2client accepts list[str] at runtime
+    )
     return gspread.authorize(creds)
 
 @st.cache_data(ttl=600)
@@ -133,28 +142,29 @@ def clean_currency(value):
 def clean_invoice(value):
     return re.sub(r'[\W_]+', '', str(value).lower())
 
-def check_duplicate(raw_data, new_invoice, new_total):
+def check_duplicate(raw_data, new_invoice, new_total=None):
+    """Return True when the invoice number already exists in the sheet.
+
+    Duplicate detection is based on invoice number only (normalized), because the
+    same receipt scanned again should be blocked even if parsed totals differ slightly.
+    """
     try:
         if not raw_data or len(raw_data) <= 1:
             return False
-            
-        target_inv = clean_invoice(new_invoice)
-        target_tot = clean_currency(new_total)
 
-        if "n/a" in target_inv or target_inv == "":
+        target_inv = clean_invoice(new_invoice)
+
+        # Ignore missing/unclear invoice numbers (can't reliably dedupe them).
+        if not target_inv or target_inv in {"na", "n/a", "unclear", "none", "null", "unknown"}:
             return False
 
         for row in raw_data[1:]:
-            if len(row) > 9:
-                old_inv = row[5]
-                old_tot = row[9]
-                db_inv = clean_invoice(old_inv)
-                db_tot = clean_currency(old_tot)
-                
-                if db_inv == target_inv and abs(db_tot - target_tot) < 0.1:
+            if len(row) > 5:
+                old_inv = clean_invoice(row[5])
+                if old_inv and old_inv == target_inv:
                     return True
         return False
-    except:
+    except Exception:
         return False
 
 def delete_row_by_invoice(sheet, invoice_to_delete, current_user, inv_col=6):
