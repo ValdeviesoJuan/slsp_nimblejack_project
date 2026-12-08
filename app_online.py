@@ -195,7 +195,7 @@ def check_duplicate(raw_data, new_invoice, new_total=None):
 
         for row in raw_data[1:]:
             if len(row) > 5:
-                old_inv = clean_invoice(row[5])
+                old_inv = clean_invoice(row[8])
                 if old_inv and old_inv == target_inv:
                     return True
         return False
