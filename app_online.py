@@ -202,17 +202,25 @@ def check_duplicate(raw_data, new_invoice, new_total=None):
     except Exception:
         return False
 
-def delete_row_by_invoice(sheet, invoice_to_delete, current_user, inv_col=6):
+def delete_row_by_invoice(sheet, row_number, invoice_to_delete, current_user, inv_col=6):
     try:
-        # Convert invoice_to_delete to string to prevent gspread type mismatches (e.g. if Pandas read it as an int)
-        query = str(invoice_to_delete)
-        cell_list = sheet.findall(query, in_column=inv_col)
-        for cell in cell_list:
-            row_user = sheet.cell(cell.row, 2).value
-            if str(row_user).strip() == str(current_user).strip():
-                sheet.delete_rows(cell.row)
-                return True, "✅ Transaction deleted."
-        return False, f"❌ Error: Invoice '{query}' not found or permission denied."
+        # Verify the target row before deleting to avoid removing the wrong transaction
+        # when invoice numbers are duplicated or the sheet has changed.
+        row_values = sheet.row_values(row_number)
+        if len(row_values) < 2:
+            return False, "❌ Error: Selected transaction no longer exists. Please refresh."
+
+        row_user = str(row_values[1]).strip() if len(row_values) > 1 else ""
+        row_invoice = row_values[inv_col - 1] if len(row_values) >= inv_col else ""
+
+        if row_user != str(current_user).strip():
+            return False, "❌ Error: Permission denied for the selected transaction."
+
+        if clean_invoice(row_invoice) != clean_invoice(invoice_to_delete):
+            return False, "❌ Error: The sheet changed since it was loaded. Please refresh and try again."
+
+        sheet.delete_rows(row_number)
+        return True, "✅ Transaction deleted."
     except Exception as e:
         return False, f"❌ System Error: {str(e)}"
 
@@ -449,10 +457,18 @@ with tab2:
                         
                         if st.button("Delete"):
                             # +1 because gspread is 1-indexed, and df.columns is 0-indexed
-                            inv_col_index = user_df.columns.get_loc(inv_col_name) + 1 
+                            inv_col_index = user_df.columns.get_loc(inv_col_name) + 1
+                            # DataFrame index maps to sheet row: header is row 1, first data row is df index 0 => sheet row 2
+                            sheet_row_number = int(selected_idx) + 2
                             client = get_google_sheet_client()
                             sheet = client.open_by_key(st.session_state['sheet_id']).sheet1
-                            success, msg = delete_row_by_invoice(sheet, invoice_to_delete, st.session_state['user'], inv_col=inv_col_index)
+                            success, msg = delete_row_by_invoice(
+                                sheet,
+                                sheet_row_number,
+                                invoice_to_delete,
+                                st.session_state['user'],
+                                inv_col=inv_col_index,
+                            )
                             if success:
                                 # Clear cache to force updated display
                                 st.cache_data.clear()
