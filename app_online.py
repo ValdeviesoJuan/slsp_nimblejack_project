@@ -260,138 +260,190 @@ with tab1:
 
     if uploaded_file:
         image = Image.open(uploaded_file)
+        file_id = f"{uploaded_file.name}-{uploaded_file.size}-{getattr(uploaded_file, 'last_modified', '')}"
+
+        if st.session_state.get("last_processed_file_id") != file_id:
+            st.session_state["last_processed_file_id"] = file_id
+            st.session_state["last_processed_result"] = None
+
+        process_clicked = st.button("Process Document", type="primary")
+        status = st.container()
+
+        stored_result = st.session_state.get("last_processed_result")
+        if stored_result and stored_result.get("file_id") == file_id and not process_clicked:
+            with status:
+                kind = stored_result.get("kind")
+                message = stored_result.get("message", "")
+                if kind == "success":
+                    st.success(message)
+                elif kind == "duplicate":
+                    st.error(message)
+                elif kind == "error":
+                    st.error(message)
+                data = stored_result.get("data")
+                if data:
+                    c1, c2, c3 = st.columns(3)
+                    c1.metric("Merchant", data.get("merchant", "N/A"))
+                    c2.metric("Date", data.get("date", "N/A"))
+                    c3.metric("Invoice #", data.get("invoice_num", "N/A"))
+                    f1, f2, f3 = st.columns(3)
+                    f1.metric("Net", f"{data.get('net_amt', '0.00')}")
+                    f2.metric("VAT", f"{data.get('vat_amt', '0.00')}")
+                    f3.metric("TOTAL", f"{data.get('currency', '')} {data.get('total', '0.00')}".strip())
+
         st.image(image, width=300)
-        
-        if st.button("Process Document"):
-            with st.spinner("⚡ NimbleJack AI is processing..."):
-                
-                # --- NEW GENERATION MODEL LIST ---
-                # Based on the user's explicit Google AI Studio API permissions
-                model_list = [
-                   "gemini-3.5-flash-lite",
-                   'gemini-2.5-flash',
-                   'gemini-2.0-flash',
-                   'gemini-flash-latest'
-                ]
-                
-                ai_response_text = None
-                error_logs = []
 
-                for model_name in model_list:
-                    try:
-                        prompt = """
-                        Extract these exact keys in JSON format: "invoice_date" (when the invoice was issued/taken, usually it's in line with the time. Also when extracting the date, it must be strictly YYYY-MM-DD), "merchant", "tax_type", "tin", "currency", "invoice_type", "invoice_number", "total_amount", "net_amount", "vat_amount".
-                        Do not include Markdown. Only return the JSON object.
-                        If Net/VAT are missing, calculate them (Net = Total / 1.12).
-                        For the tax_type key, examples of its values are "VAT", "Non-VAT", if you can't find it, return "N/A".
-                        For the invoice_type key, examples of its values are "Sales Invoice", "Official Receipt", "Cash Invoice", "Service Invoice", "Acknowledgement Receipt", etc. If you can't find it, return "N/A".
-                        If any key is unclear, return "Unclear" for that key.
-                        If any key is missing or can't be found, return "N/A" for that key.
-                        """
-                        response = genai_client.models.generate_content(
-                            model=model_name,
-                            contents=[prompt, image],
-                        )
-                        ai_response_text = response.text
-                        break 
-                    except Exception as e:
-                        # Save the error for this specific model so we don't just see the last one
-                        error_logs.append(f"{model_name}: {str(e)}")
-                        time.sleep(1)
-                        continue
-                
-                if ai_response_text is None:
-                    detailed_errors = " | ".join(error_logs)
-                    st.error(f"System Busy. Error Details: {detailed_errors}")
-                    st.stop()
+        if process_clicked:
+            with status:
+                with st.spinner("⚡ NimbleJack AI is processing..."):
+                    
+                    # --- NEW GENERATION MODEL LIST ---
+                    # Based on the user's explicit Google AI Studio API permissions
+                    model_list = [
+                       "gemini-3.5-flash-lite",
+                       'gemini-2.5-flash',
+                       'gemini-2.0-flash',
+                       'gemini-flash-latest'
+                    ]
+                    
+                    ai_response_text = None
+                    error_logs = []
 
-                # --- SMART JSON PARSER ---
-                try:
-                    match = re.search(r'\{.*\}', ai_response_text, re.DOTALL)
-                    if match:
-                        clean_text = match.group(0)
-                        data = json.loads(clean_text)
-                    else:
-                        raise ValueError("No JSON found")
-                    
-                    date = data.get("date", "N/A")
-                    invoice_date = data.get("invoice_date", "N/A")
-                    merchant = data.get("merchant", "N/A")
-                    tax_type = data.get("tax_type", "N/A")
-                    tin = data.get("tin", "N/A")
-                    currency = data.get("currency", "N/A")
-                    invoice_type = data.get("invoice_type", "N/A")
-                    invoice_num = data.get("invoice_number", "N/A")
-                    total = data.get("total_amount", "0.00")
-                    net_amt = data.get("net_amount", "0.00")
-                    vat_amt = data.get("vat_amount", "0.00")
-                except Exception as e:
-                    st.error(f"Error parsing receipt data. (Raw AI: {ai_response_text[:50]}...)")
-                    st.stop()
-
-                c1, c2, c3 = st.columns(3)
-                c1.metric("Merchant", merchant)
-                c2.metric("Date", date)
-                c3.metric("Invoice #", invoice_num)
-                f1, f2, f3 = st.columns(3)
-                f1.metric("Net", f"{net_amt}")
-                f2.metric("VAT", f"{vat_amt}")
-                f3.metric("TOTAL", f"{total}")
-                
-                try:
-                    client = get_google_sheet_client()
-                    sheet = client.open_by_key(st.session_state['sheet_id']).sheet1
-                    
-                    # Fetch cached data matrix for in-memory duplicate check
-                    raw_data = fetch_sheet_data(st.session_state['sheet_id'])
-                    
-                    if check_duplicate(raw_data, invoice_num, total):
-                        st.error(f"❌ Duplicate Blocked: Invoice '{invoice_num}' exists.")
-                    else:
-                        clean_merch = re.sub(r'[\W_]+', '_', str(merchant)).strip('_')
-                        clean_inv = re.sub(r'[\W_]+', '_', str(invoice_num)).strip('_')
-                        fname = f"{date}_{clean_merch}_{clean_inv}.jpg".replace("/", "-").replace(" ", "_")
-                        
-                        folder_id = st.session_state.get('folder_id', '')
-                        img_link = upload_to_drive(uploaded_file, fname, folder_id)
-                        
-                        row_data = [
-                            str(datetime.now()), 
-                            st.session_state['user'], 
-                            invoice_date,
-                            merchant, 
-                            tax_type,
-                            tin, 
-                            currency,
-                            invoice_type,
-                            invoice_num, 
-                            total,
-                            net_amt, 
-                            vat_amt, 
-                            img_link
-                        ]
-                        sheet.append_row(row_data)
-                        
-                        # Apply Auto-Sort chronologically by Invoice Date (Column 5/E, ascending)
+                    for model_name in model_list:
                         try:
-                            # Get the actual bound of the data so we only sort rows with data
-                            last_data_row = len(sheet.col_values(1))
-                            if last_data_row > 1:
-                                # Range A2 to Z (to include all future possible columns), up to last_data_row
-                                sheet.sort((5, 'asc'), range=f'A2:Z{last_data_row}')
+                            prompt = """
+                            Extract these exact keys in JSON format: "invoice_date" (when the invoice was issued/taken, usually it's in line with the time. Also when extracting the date, it must be strictly YYYY-MM-DD), "merchant", "tax_type", "tin", "currency", "invoice_type", "invoice_number", "total_amount", "net_amount", "vat_amount".
+                            Do not include Markdown. Only return the JSON object.
+                            If Net/VAT are missing, calculate them (Net = Total / 1.12).
+                            For the tax_type key, examples of its values are "VAT", "Non-VAT", if you can't find it, return "N/A".
+                            For the invoice_type key, examples of its values are "Sales Invoice", "Official Receipt", "Cash Invoice", "Service Invoice", "Acknowledgement Receipt", etc. If you can't find it, return "N/A".
+                            If any key is unclear, return "Unclear" for that key.
+                            If any key is missing or can't be found, return "N/A" for that key.
+                            """
+                            response = genai_client.models.generate_content(
+                                model=model_name,
+                                contents=[prompt, image],
+                            )
+                            ai_response_text = response.text
+                            break 
                         except Exception as e:
-                            # Failing to sort shouldn't block the user from proceeding
-                            print(f"Auto-sort warning: {e}")
-                        
-                        # Clear cache to force next reload to fetch updated sheet content
-                        st.cache_data.clear()
-                        
-                        st.success("Saved & Chronologically Sorted!")
-                        time.sleep(1)
-                        st.rerun()
-                except Exception as e:
-                    st.error(f"Save Failed: {e}")
+                            # Save the error for this specific model so we don't just see the last one
+                            error_logs.append(f"{model_name}: {str(e)}")
+                            time.sleep(1)
+                            continue
                     
+                    if ai_response_text is None:
+                        detailed_errors = " | ".join(error_logs)
+                        st.error(f"System Busy. Error Details: {detailed_errors}")
+                        st.stop()
+
+                    # --- SMART JSON PARSER ---
+                    try:
+                        match = re.search(r'\{.*\}', ai_response_text, re.DOTALL)
+                        if match:
+                            clean_text = match.group(0)
+                            data = json.loads(clean_text)
+                        else:
+                            raise ValueError("No JSON found")
+                        
+                        date = data.get("date", "N/A")
+                        invoice_date = data.get("invoice_date", "N/A")
+                        merchant = data.get("merchant", "N/A")
+                        tax_type = data.get("tax_type", "N/A")
+                        tin = data.get("tin", "N/A")
+                        currency = data.get("currency", "N/A")
+                        invoice_type = data.get("invoice_type", "N/A")
+                        invoice_num = data.get("invoice_number", "N/A")
+                        total = data.get("total_amount", "0.00")
+                        net_amt = data.get("net_amount", "0.00")
+                        vat_amt = data.get("vat_amount", "0.00")
+                    except Exception as e:
+                        st.error(f"Error parsing receipt data. (Raw AI: {ai_response_text[:50]}...)")
+                        st.stop()
+
+                    c1, c2, c3 = st.columns(3)
+                    c1.metric("Merchant", merchant)
+                    c2.metric("Date", date)
+                    c3.metric("Invoice #", invoice_num)
+                    f1, f2, f3 = st.columns(3)
+                    f1.metric("Net", f"{net_amt}")
+                    f2.metric("VAT", f"{vat_amt}")
+                    f3.metric("TOTAL", f"{total}")
+                    
+                    try:
+                        client = get_google_sheet_client()
+                        sheet = client.open_by_key(st.session_state['sheet_id']).sheet1
+                        
+                        # Fetch cached data matrix for in-memory duplicate check
+                        raw_data = fetch_sheet_data(st.session_state['sheet_id'])
+                        
+                        result_data = {
+                            "merchant": merchant,
+                            "date": date,
+                            "invoice_num": invoice_num,
+                            "net_amt": net_amt,
+                            "vat_amt": vat_amt,
+                            "total": total,
+                            "currency": currency,
+                        }
+
+                        if check_duplicate(raw_data, invoice_num, total):
+                            st.session_state["last_processed_result"] = {
+                                "file_id": file_id,
+                                "kind": "duplicate",
+                                "message": f"? Duplicate Blocked: Invoice '{invoice_num}' exists.",
+                                "data": result_data,
+                            }
+                            st.rerun()
+                        else:
+                            clean_merch = re.sub(r'[\W_]+', '_', str(merchant)).strip('_')
+                            clean_inv = re.sub(r'[\W_]+', '_', str(invoice_num)).strip('_')
+                            fname = f"{date}_{clean_merch}_{clean_inv}.jpg".replace("/", "-").replace(" ", "_")
+                            
+                            folder_id = st.session_state.get('folder_id', '')
+                            img_link = upload_to_drive(uploaded_file, fname, folder_id)
+                            
+                            row_data = [
+                                str(datetime.now()), 
+                                st.session_state['user'], 
+                                invoice_date,
+                                merchant, 
+                                tax_type,
+                                tin, 
+                                currency,
+                                invoice_type,
+                                invoice_num, 
+                                total,
+                                net_amt, 
+                                vat_amt, 
+                                img_link
+                            ]
+                            sheet.append_row(row_data)
+                            
+                            # Apply Auto-Sort chronologically by Invoice Date (Column 5/E, ascending)
+                            try:
+                                # Get the actual bound of the data so we only sort rows with data
+                                last_data_row = len(sheet.col_values(1))
+                                if last_data_row > 1:
+                                    # Range A2 to Z (to include all future possible columns), up to last_data_row
+                                    sheet.sort((5, 'asc'), range=f'A2:Z{last_data_row}')
+                            except Exception as e:
+                                # Failing to sort shouldn't block the user from proceeding
+                                print(f"Auto-sort warning: {e}")
+                            
+                            # Clear cache to force next reload to fetch updated sheet content
+                            st.cache_data.clear()
+                            
+                            st.session_state["last_processed_result"] = {
+                                "file_id": file_id,
+                                "kind": "success",
+                                "message": "Saved & Chronologically Sorted!",
+                                "data": result_data,
+                            }
+                            st.rerun()
+                    except Exception as e:
+                        st.error(f"Save Failed: {e}")
+                        
 with tab2:
     st.markdown("### Transaction History")
     try:
