@@ -334,8 +334,12 @@ with tab1:
                     
                     if ai_response_text is None:
                         detailed_errors = " | ".join(error_logs)
-                        st.error(f"System Busy. Error Details: {detailed_errors}")
-                        st.stop()
+                        st.session_state["last_processed_result"] = {
+                            "file_id": file_id,
+                            "kind": "error",
+                            "message": f"System Busy. Error Details: {detailed_errors}",
+                        }
+                        st.rerun()
 
                     # --- SMART JSON PARSER ---
                     try:
@@ -358,8 +362,12 @@ with tab1:
                         net_amt = data.get("net_amount", "0.00")
                         vat_amt = data.get("vat_amount", "0.00")
                     except Exception as e:
-                        st.error(f"Error parsing receipt data. (Raw AI: {ai_response_text[:50]}...)")
-                        st.stop()
+                        st.session_state["last_processed_result"] = {
+                            "file_id": file_id,
+                            "kind": "error",
+                            "message": f"Error parsing receipt data. (Raw AI: {ai_response_text[:50]}...)",
+                        }
+                        st.rerun()
 
                     c1, c2, c3 = st.columns(3)
                     c1.metric("Merchant", merchant)
@@ -442,7 +450,12 @@ with tab1:
                             }
                             st.rerun()
                     except Exception as e:
-                        st.error(f"Save Failed: {e}")
+                        st.session_state["last_processed_result"] = {
+                            "file_id": file_id,
+                            "kind": "error",
+                            "message": f"Save Failed: {e}",
+                        }
+                        st.rerun()
                         
 with tab2:
     st.markdown("### Transaction History")
