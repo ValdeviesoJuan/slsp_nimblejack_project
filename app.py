@@ -26,6 +26,17 @@ hide_streamlit_style = """
             footer {visibility: hidden;}
             header {visibility: hidden;}
             .stDeployButton {display:none;}
+            /* Keep dataframe toolbar visible (no hover required) */
+            [data-testid="stElementToolbar"] {
+                opacity: 1 !important;
+                visibility: visible !important;
+            }
+            /* Give the main content/table more horizontal room */
+            .block-container {
+                max-width: 1400px;
+                padding-left: 2rem;
+                padding-right: 2rem;
+            }
             </style>
             """
 st.markdown(hide_streamlit_style, unsafe_allow_html=True)
@@ -442,8 +453,21 @@ with tab2:
                         file_name=f"nimblejack_receipts_{st.session_state['user']}.xlsx",
                         mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
                     )
-                    
-                    st.dataframe(user_df, use_container_width=True)
+
+                    # Display-only formatting: show Date_Created time as 12-hour with AM/PM
+                    display_df = user_df.copy()
+                    for col in display_df.columns:
+                        if "date_created" in col.lower().replace(" ", "_") or col.lower() in ("timestamp", "date created"):
+                            def _format_date_created(value):
+                                dt = pd.to_datetime(value, errors="coerce")
+                                if pd.isna(dt):
+                                    return value
+                                return dt.strftime("%Y-%m-%d %I:%M:%S %p")
+
+                            display_df[col] = display_df[col].apply(_format_date_created)
+                            break
+
+                    st.dataframe(display_df, use_container_width=True)
                     st.divider()
                     st.subheader("🗑️ Delete Transaction")
                     
@@ -474,29 +498,41 @@ with tab2:
                         options = user_df.index.tolist()
                         selected_idx = st.selectbox("Select Transaction to Delete:", options, format_func=format_transaction)
                         invoice_to_delete = user_df.loc[selected_idx, inv_col_name]
-                        
-                        if st.button("Delete"):
-                            # +1 because gspread is 1-indexed, and df.columns is 0-indexed
-                            inv_col_index = user_df.columns.get_loc(inv_col_name) + 1
-                            # DataFrame index maps to sheet row: header is row 1, first data row is df index 0 => sheet row 2
-                            sheet_row_number = int(selected_idx) + 2
-                            client = get_google_sheet_client()
-                            sheet = client.open_by_key(st.session_state['sheet_id']).sheet1
-                            success, msg = delete_row_by_invoice(
-                                sheet,
-                                sheet_row_number,
-                                invoice_to_delete,
-                                st.session_state['user'],
-                                inv_col=inv_col_index,
+
+                        @st.dialog("Confirm delete")
+                        def confirm_delete_dialog():
+                            st.warning(
+                                f"Are you sure you want to delete Invoice '{invoice_to_delete}'? This cannot be undone."
                             )
-                            if success:
-                                # Clear cache to force updated display
-                                st.cache_data.clear()
-                                st.success(msg)
-                                time.sleep(1)
-                                st.rerun()
-                            else:
-                                st.error(msg)
+                            confirm_col, cancel_col = st.columns(2)
+                            with confirm_col:
+                                if st.button("Yes, delete", type="primary"):
+                                    # +1 because gspread is 1-indexed, and df.columns is 0-indexed
+                                    inv_col_index = user_df.columns.get_loc(inv_col_name) + 1
+                                    # DataFrame index maps to sheet row: header is row 1, first data row is df index 0 => sheet row 2
+                                    sheet_row_number = int(selected_idx) + 2
+                                    client = get_google_sheet_client()
+                                    sheet = client.open_by_key(st.session_state['sheet_id']).sheet1
+                                    success, msg = delete_row_by_invoice(
+                                        sheet,
+                                        sheet_row_number,
+                                        invoice_to_delete,
+                                        st.session_state['user'],
+                                        inv_col=inv_col_index,
+                                    )
+                                    if success:
+                                        # Clear cache to force updated display
+                                        st.cache_data.clear()
+                                        st.session_state.pop("pending_delete", None)
+                                        st.rerun()
+                                    else:
+                                        st.error(msg)
+                            with cancel_col:
+                                if st.button("Cancel"):
+                                    st.rerun()
+
+                        if st.button("Delete", type="primary"):
+                            confirm_delete_dialog()
                     else:
                         st.warning("Cannot find 'Invoice' column.")
                 else:
